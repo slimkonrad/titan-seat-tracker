@@ -58,61 +58,83 @@ COLUMNS = (
 
 
 class Storage:
-    """Saves snapshot rows to Postgres (if DATABASE_URL is set) or SQLite."""
+    """Saves snapshot rows to Postgres (if DATABASE_URL is set) or SQLite.
+
+    It only holds a database connection while it's saving a batch, so a
+    long scrape doesn't keep Neon's compute awake (and use up free hours)
+    while the browser is busy clicking through CSUF's pages.
+    """
 
     def __init__(self) -> None:
-        url = os.environ.get("DATABASE_URL")
-        if url:
-            import psycopg  # only needed for Postgres
-
-            self.conn = psycopg.connect(url)
+        self.url = os.environ.get("DATABASE_URL")
+        if self.url:
             self.placeholder = "%s"
             self.where = "Postgres (DATABASE_URL)"
             id_col = "id BIGSERIAL PRIMARY KEY"
             time_type = "TIMESTAMPTZ"
         else:
-            self.conn = sqlite3.connect(DB_PATH)
             self.placeholder = "?"
             self.where = DB_PATH
             id_col = "id INTEGER PRIMARY KEY AUTOINCREMENT"
             time_type = "TEXT"
 
-        self.conn.execute(
-            f"""
-            CREATE TABLE IF NOT EXISTS snapshots (
-                {id_col},
-                scraped_at        {time_type} NOT NULL,  -- UTC time the run started
-                term              TEXT NOT NULL,         -- e.g. 2273 = Spring 2027
-                subject           TEXT NOT NULL,         -- e.g. CPSC
-                class_nbr         TEXT NOT NULL,         -- e.g. 18416
-                course            TEXT,                  -- e.g. CPSC 120A
-                section           TEXT,                  -- e.g. 01
-                title             TEXT,
-                capacity          INTEGER,
-                enrolled          INTEGER,
-                available         INTEGER,
-                waitlist_capacity INTEGER,
-                waitlist_total    INTEGER
+        with self._connect() as conn:
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS snapshots (
+                    {id_col},
+                    scraped_at        {time_type} NOT NULL,  -- UTC time the run started
+                    term              TEXT NOT NULL,         -- e.g. 2273 = Spring 2027
+                    subject           TEXT NOT NULL,         -- e.g. CPSC
+                    class_nbr         TEXT NOT NULL,         -- e.g. 18416
+                    course            TEXT,                  -- e.g. CPSC 120A
+                    section           TEXT,                  -- e.g. 01
+                    title             TEXT,
+                    capacity          INTEGER,
+                    enrolled          INTEGER,
+                    available         INTEGER,
+                    waitlist_capacity INTEGER,
+                    waitlist_total    INTEGER
+                )
+                """
             )
-            """
-        )
-        self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_class_time ON snapshots (class_nbr, scraped_at)"
-        )
-        self.conn.commit()
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_class_time ON snapshots (class_nbr, scraped_at)"
+            )
+            conn.commit()
+
+    def _connect(self):
+        if self.url:
+            import psycopg  # only needed for Postgres
+
+            return psycopg.connect(self.url)
+        return closing_sqlite(DB_PATH)
 
     def save(self, rows: list[dict]) -> None:
-        """Insert a batch of rows in one round trip."""
+        """Open a connection, insert a batch of rows, and close it again."""
         if not rows:
             return
         marks = ", ".join([self.placeholder] * len(COLUMNS))
         sql = f"INSERT INTO snapshots ({', '.join(COLUMNS)}) VALUES ({marks})"
         values = [tuple(r[c] for c in COLUMNS) for r in rows]
-        cur = self.conn.cursor()
-        cur.executemany(sql, values)
-        self.conn.commit()
+        with self._connect() as conn:
+            conn.cursor().executemany(sql, values)
+            conn.commit()
 
     def close(self) -> None:
+        pass  # nothing stays open between saves
+
+
+class closing_sqlite:
+    """sqlite3's own 'with' block commits but doesn't close; this does both."""
+
+    def __init__(self, path: str) -> None:
+        self.conn = sqlite3.connect(path)
+
+    def __enter__(self):
+        return self.conn
+
+    def __exit__(self, *exc) -> None:
         self.conn.close()
 
 
@@ -247,7 +269,7 @@ def scrape(term: str, subject: str, limit: int | None, headed: bool, delay: floa
                         f"{row['enrolled']}/{row['capacity']} enrolled, "
                         f"{row['available']} open, waitlist {row['waitlist_total']}"
                     )
-                    if len(batch) >= 25:
+                    if len(batch) >= 50:
                         flush()
 
                     page.get_by_role("button", name="View Search Results").click()
