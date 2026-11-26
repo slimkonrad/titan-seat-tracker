@@ -15,7 +15,7 @@ jobs:
       fail-fast: false     # one department failing doesn't cancel the others
       max-parallel: 3      # at most 3 departments at once, to go easy on CSUF's server
       matrix:
-        subject: [CPSC, MATH, PHYS, CHEM, BIOL, GEOL]
+        subject: [CPSC, MATH, PHYS, CHEM, GEOL]
     concurrency:
       group: scrape-${{ matrix.subject }}  # never two runs of the same department at once
       cancel-in-progress: false

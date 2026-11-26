@@ -50,6 +50,19 @@ FIELDS = {
 
 RESULTS_TEXT = re.compile(r"class section\(s\) found")
 
+# Things the scraper never looks at. Blocking them means fewer requests to
+# CSUF's server and faster page loads. Stylesheets are left alone on purpose:
+# PeopleSoft uses CSS to hide some elements, and without it hidden buttons
+# could show up and confuse the clicks.
+BLOCKED_TYPES = {"image", "font", "media"}
+
+
+def block_extras(route) -> None:
+    if route.request.resource_type in BLOCKED_TYPES:
+        route.abort()
+    else:
+        route.fallback()  # let it load normally
+
 
 COLUMNS = (
     "scraped_at", "term", "subject", "class_nbr", "course", "section", "title",
@@ -176,14 +189,39 @@ def set_select(page, label: str, value: str) -> None:
     raise RuntimeError(f"Couldn't set {label} to {value}")
 
 
-def run_search(page, term: str, subject: str) -> None:
-    """Fill in the search form and land on the results page."""
+TOO_MANY_TEXT = re.compile(r"exceed the maximum limit")
+
+# CSUF refuses searches that would return more than 300 sections. When that
+# happens we split the department by course number instead. PeopleSoft only
+# allows one bound per search, so the split is "up to 299" and "300 and up".
+SPLITS = [("less than or equal to", "299"), ("greater than or equal to", "300")]
+
+
+def set_course_number(page, rule: tuple[str, str] | None) -> None:
+    """Fill the Course Number filter, or clear it when rule is None."""
+    op = page.get_by_label("Course Number")
+    number_box = op.locator("xpath=following::input[@type='text'][1]")
+    label, number = rule if rule else ("is exactly", "")
+    current = op.evaluate("el => el.options[el.selectedIndex]?.text ?? ''")
+    if current.strip() != label:
+        op.select_option(label=label)
+        time.sleep(1.5)  # PeopleSoft round trip
+    number_box.fill(number)
+
+
+def run_search(page, term: str, subject: str, rule: tuple[str, str] | None = None) -> bool:
+    """Fill in the search form and submit it.
+
+    Returns True on the results page, or False if CSUF says the search
+    would return too many sections.
+    """
     open_search_page(page)
 
     for attempt in range(1, 3):
         set_select(page, "Term", term)
         set_select(page, "Subject", subject)
         set_select(page, "Course Career", "UGRD")
+        set_course_number(page, rule)
         open_only = page.get_by_role("checkbox", name="Show Open Classes Only")
         if open_only.is_checked():
             open_only.uncheck()
@@ -206,7 +244,14 @@ def run_search(page, term: str, subject: str) -> None:
     except PWTimeout:
         pass
 
-    expect(page.get_by_text(RESULTS_TEXT)).to_be_visible(timeout=30000)
+    results = page.get_by_text(RESULTS_TEXT)
+    too_many = page.get_by_text(TOO_MANY_TEXT)
+    expect(results.or_(too_many).first).to_be_visible(timeout=30000)
+    return not too_many.is_visible()
+
+
+def describe(rule: tuple[str, str] | None) -> str:
+    return f"course number {rule[0]} {rule[1]}" if rule else "all courses"
 
 
 def parse_detail(page, subject: str) -> dict:
@@ -249,38 +294,54 @@ def scrape(term: str, subject: str, limit: int | None, headed: bool, delay: floa
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=not headed)
             page = browser.new_page()
+            page.route("**/*", block_extras)
 
-            run_search(page, term, subject)
+            # Search the whole department, or in pieces if it has 300+ sections.
+            rules: list = [None]
+            if not run_search(page, term, subject):
+                print(f"  ({subject} has over 300 sections, splitting the search by course number)")
+                rules = SPLITS
 
-            class_nbrs = page.get_by_role("link", name=re.compile(r"^\d{5}$")).all_inner_texts()
-            class_nbrs = [n.strip() for n in class_nbrs]
-            if limit:
-                class_nbrs = class_nbrs[:limit]
-            print(f"Found {len(class_nbrs)} sections for {subject} (term {term})")
-
-            for i, nbr in enumerate(class_nbrs, start=1):
-                try:
-                    page.get_by_role("link", name=nbr, exact=True).click()
-                    row = parse_detail(page, subject)
-                    row.update(scraped_at=scraped_at, term=term, subject=subject, class_nbr=nbr)
-                    batch.append(row)
-                    print(
-                        f"[{i}/{len(class_nbrs)}] {nbr} {row['course']}-{row['section']}: "
-                        f"{row['enrolled']}/{row['capacity']} enrolled, "
-                        f"{row['available']} open, waitlist {row['waitlist_total']}"
-                    )
-                    if len(batch) >= 50:
-                        flush()
-
-                    page.get_by_role("button", name="View Search Results").click()
-                    expect(page.get_by_text(RESULTS_TEXT)).to_be_visible(timeout=30000)
-
-                except Exception as e:  # keep going if one section misbehaves
+            todo = limit
+            for rule in rules:
+                if rule is not None and not run_search(page, term, subject, rule):
+                    print(f"  SKIPPED {subject} {describe(rule)}: still over 300 sections")
                     failed += 1
-                    print(f"[{i}/{len(class_nbrs)}] {nbr} FAILED: {type(e).__name__}: {e}")
-                    run_search(page, term, subject)  # start fresh from the results page
+                    continue
 
-                time.sleep(delay)  # be polite to CSUF's servers
+                class_nbrs = page.get_by_role("link", name=re.compile(r"^\d{5}$")).all_inner_texts()
+                class_nbrs = [n.strip() for n in class_nbrs]
+                if todo is not None:
+                    class_nbrs = class_nbrs[:todo]
+                    todo -= len(class_nbrs)
+                print(f"Found {len(class_nbrs)} sections for {subject} (term {term}, {describe(rule)})")
+
+                for i, nbr in enumerate(class_nbrs, start=1):
+                    try:
+                        page.get_by_role("link", name=nbr, exact=True).click()
+                        row = parse_detail(page, subject)
+                        row.update(scraped_at=scraped_at, term=term, subject=subject, class_nbr=nbr)
+                        batch.append(row)
+                        print(
+                            f"[{i}/{len(class_nbrs)}] {nbr} {row['course']}-{row['section']}: "
+                            f"{row['enrolled']}/{row['capacity']} enrolled, "
+                            f"{row['available']} open, waitlist {row['waitlist_total']}"
+                        )
+                        if len(batch) >= 50:
+                            flush()
+
+                        page.get_by_role("button", name="View Search Results").click()
+                        expect(page.get_by_text(RESULTS_TEXT)).to_be_visible(timeout=30000)
+
+                    except Exception as e:  # keep going if one section misbehaves
+                        failed += 1
+                        print(f"[{i}/{len(class_nbrs)}] {nbr} FAILED: {type(e).__name__}: {e}")
+                        run_search(page, term, subject, rule)  # back to this piece's results
+
+                    time.sleep(delay)  # be polite to CSUF's servers
+
+                if todo is not None and todo <= 0:
+                    break
 
             browser.close()
     finally:
@@ -302,5 +363,14 @@ if __name__ == "__main__":
     parser.add_argument("--delay", type=float, default=2.0, help="seconds between sections")
     args = parser.parse_args()
 
+    problems = []
     for subject in [s.strip().upper() for s in args.subject.split(",") if s.strip()]:
-        scrape(args.term, subject, args.limit, args.headed, args.delay)
+        try:  # one department failing shouldn't stop the rest
+            scrape(args.term, subject, args.limit, args.headed, args.delay)
+        except Exception as e:
+            print(f"{subject} FAILED: {type(e).__name__}: {str(e).splitlines()[0]}")
+            problems.append(subject)
+
+    if problems:
+        print(f"Finished with problems in: {', '.join(problems)}")
+        raise SystemExit(1)  # marks the GitHub Actions job red so you notice
