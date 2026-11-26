@@ -1,20 +1,33 @@
 """
-Titan Seat Tracker - scraper v1
+Titan Seat Tracker - scraper v2
 
 Searches CSUF's public class schedule for one subject, opens every section's
-detail page, and saves a snapshot of its seat counts to a SQLite database.
+detail page, and saves a snapshot of its seat counts to a database.
+
+Where data goes:
+    - If DATABASE_URL is set (in a .env file or the environment), rows go to
+      Postgres, e.g. Neon. This is what GitHub Actions uses.
+    - Otherwise rows go to a local SQLite file, seats.db.
 
 Usage:
     python scraper.py --limit 3 --headed     # quick test: 3 sections, visible browser
     python scraper.py                        # full run for CPSC, Spring 2027
-    python scraper.py --subject MATH         # a different department
+    python scraper.py --subject CPSC,MATH    # several departments
 """
 
 import argparse
+import os
 import re
 import sqlite3
 import time
 from datetime import datetime, timezone
+
+try:  # load DATABASE_URL from a local .env file if python-dotenv is installed
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PWTimeout
@@ -38,32 +51,69 @@ FIELDS = {
 RESULTS_TEXT = re.compile(r"class section\(s\) found")
 
 
-def init_db(path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(path)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS snapshots (
-            id                INTEGER PRIMARY KEY AUTOINCREMENT,
-            scraped_at        TEXT NOT NULL,   -- UTC time the run started
-            term              TEXT NOT NULL,   -- e.g. 2273 = Spring 2027
-            subject           TEXT NOT NULL,   -- e.g. CPSC
-            class_nbr         TEXT NOT NULL,   -- e.g. 18416
-            course            TEXT,            -- e.g. CPSC 120A
-            section           TEXT,            -- e.g. 01
-            title             TEXT,
-            capacity          INTEGER,
-            enrolled          INTEGER,
-            available         INTEGER,
-            waitlist_capacity INTEGER,
-            waitlist_total    INTEGER
+COLUMNS = (
+    "scraped_at", "term", "subject", "class_nbr", "course", "section", "title",
+    "capacity", "enrolled", "available", "waitlist_capacity", "waitlist_total",
+)
+
+
+class Storage:
+    """Saves snapshot rows to Postgres (if DATABASE_URL is set) or SQLite."""
+
+    def __init__(self) -> None:
+        url = os.environ.get("DATABASE_URL")
+        if url:
+            import psycopg  # only needed for Postgres
+
+            self.conn = psycopg.connect(url)
+            self.placeholder = "%s"
+            self.where = "Postgres (DATABASE_URL)"
+            id_col = "id BIGSERIAL PRIMARY KEY"
+            time_type = "TIMESTAMPTZ"
+        else:
+            self.conn = sqlite3.connect(DB_PATH)
+            self.placeholder = "?"
+            self.where = DB_PATH
+            id_col = "id INTEGER PRIMARY KEY AUTOINCREMENT"
+            time_type = "TEXT"
+
+        self.conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS snapshots (
+                {id_col},
+                scraped_at        {time_type} NOT NULL,  -- UTC time the run started
+                term              TEXT NOT NULL,         -- e.g. 2273 = Spring 2027
+                subject           TEXT NOT NULL,         -- e.g. CPSC
+                class_nbr         TEXT NOT NULL,         -- e.g. 18416
+                course            TEXT,                  -- e.g. CPSC 120A
+                section           TEXT,                  -- e.g. 01
+                title             TEXT,
+                capacity          INTEGER,
+                enrolled          INTEGER,
+                available         INTEGER,
+                waitlist_capacity INTEGER,
+                waitlist_total    INTEGER
+            )
+            """
         )
-        """
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_class_time ON snapshots (class_nbr, scraped_at)"
-    )
-    conn.commit()
-    return conn
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_class_time ON snapshots (class_nbr, scraped_at)"
+        )
+        self.conn.commit()
+
+    def save(self, rows: list[dict]) -> None:
+        """Insert a batch of rows in one round trip."""
+        if not rows:
+            return
+        marks = ", ".join([self.placeholder] * len(COLUMNS))
+        sql = f"INSERT INTO snapshots ({', '.join(COLUMNS)}) VALUES ({marks})"
+        values = [tuple(r[c] for c in COLUMNS) for r in rows]
+        cur = self.conn.cursor()
+        cur.executemany(sql, values)
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
 
 
 def open_search_page(page) -> None:
@@ -159,72 +209,76 @@ def parse_detail(page, subject: str) -> dict:
     return row
 
 
-def scrape(term: str, subject: str, limit: int | None, headed: bool, delay: float) -> None:
-    conn = init_db(DB_PATH)
+def scrape(term: str, subject: str, limit: int | None, headed: bool, delay: float) -> int:
+    storage = Storage()
     scraped_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     saved = failed = 0
+    batch: list[dict] = []
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=not headed)
-        page = browser.new_page()
+    def flush() -> None:
+        # Save in small batches: fewer database round trips (cheaper on Neon),
+        # but a crash halfway through still keeps most of the run.
+        nonlocal saved
+        storage.save(batch)
+        saved += len(batch)
+        batch.clear()
 
-        run_search(page, term, subject)
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=not headed)
+            page = browser.new_page()
 
-        class_nbrs = page.get_by_role("link", name=re.compile(r"^\d{5}$")).all_inner_texts()
-        class_nbrs = [n.strip() for n in class_nbrs]
-        if limit:
-            class_nbrs = class_nbrs[:limit]
-        print(f"Found {len(class_nbrs)} sections for {subject} (term {term})")
+            run_search(page, term, subject)
 
-        for i, nbr in enumerate(class_nbrs, start=1):
-            try:
-                page.get_by_role("link", name=nbr, exact=True).click()
-                row = parse_detail(page, subject)
+            class_nbrs = page.get_by_role("link", name=re.compile(r"^\d{5}$")).all_inner_texts()
+            class_nbrs = [n.strip() for n in class_nbrs]
+            if limit:
+                class_nbrs = class_nbrs[:limit]
+            print(f"Found {len(class_nbrs)} sections for {subject} (term {term})")
 
-                conn.execute(
-                    """
-                    INSERT INTO snapshots (scraped_at, term, subject, class_nbr, course,
-                        section, title, capacity, enrolled, available,
-                        waitlist_capacity, waitlist_total)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        scraped_at, term, subject, nbr, row["course"], row["section"],
-                        row["title"], row["capacity"], row["enrolled"], row["available"],
-                        row["waitlist_capacity"], row["waitlist_total"],
-                    ),
-                )
-                conn.commit()
-                saved += 1
-                print(
-                    f"[{i}/{len(class_nbrs)}] {nbr} {row['course']}-{row['section']}: "
-                    f"{row['enrolled']}/{row['capacity']} enrolled, "
-                    f"{row['available']} open, waitlist {row['waitlist_total']}"
-                )
+            for i, nbr in enumerate(class_nbrs, start=1):
+                try:
+                    page.get_by_role("link", name=nbr, exact=True).click()
+                    row = parse_detail(page, subject)
+                    row.update(scraped_at=scraped_at, term=term, subject=subject, class_nbr=nbr)
+                    batch.append(row)
+                    print(
+                        f"[{i}/{len(class_nbrs)}] {nbr} {row['course']}-{row['section']}: "
+                        f"{row['enrolled']}/{row['capacity']} enrolled, "
+                        f"{row['available']} open, waitlist {row['waitlist_total']}"
+                    )
+                    if len(batch) >= 25:
+                        flush()
 
-                page.get_by_role("button", name="View Search Results").click()
-                expect(page.get_by_text(RESULTS_TEXT)).to_be_visible(timeout=30000)
+                    page.get_by_role("button", name="View Search Results").click()
+                    expect(page.get_by_text(RESULTS_TEXT)).to_be_visible(timeout=30000)
 
-            except Exception as e:  # keep going if one section misbehaves
-                failed += 1
-                print(f"[{i}/{len(class_nbrs)}] {nbr} FAILED: {type(e).__name__}: {e}")
-                run_search(page, term, subject)  # start fresh from the results page
+                except Exception as e:  # keep going if one section misbehaves
+                    failed += 1
+                    print(f"[{i}/{len(class_nbrs)}] {nbr} FAILED: {type(e).__name__}: {e}")
+                    run_search(page, term, subject)  # start fresh from the results page
 
-            time.sleep(delay)  # be polite to CSUF's servers
+                time.sleep(delay)  # be polite to CSUF's servers
 
-        browser.close()
+            browser.close()
+    finally:
+        flush()
+        storage.close()
 
-    conn.close()
-    print(f"Done. Saved {saved}, failed {failed}. Data is in {DB_PATH}")
+    print(f"Done. Saved {saved}, failed {failed}. Data is in {storage.where}")
+    return failed
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Scrape CSUF class seat counts.")
     parser.add_argument("--term", default="2273", help="term code (2273 = Spring 2027)")
-    parser.add_argument("--subject", default="CPSC", help="subject code, e.g. CPSC")
+    parser.add_argument(
+        "--subject", default="CPSC", help="subject code(s), comma-separated, e.g. CPSC,MATH"
+    )
     parser.add_argument("--limit", type=int, help="only scrape the first N sections")
     parser.add_argument("--headed", action="store_true", help="show the browser window")
     parser.add_argument("--delay", type=float, default=2.0, help="seconds between sections")
     args = parser.parse_args()
 
-    scrape(args.term, args.subject.upper(), args.limit, args.headed, args.delay)
+    for subject in [s.strip().upper() for s in args.subject.split(",") if s.strip()]:
+        scrape(args.term, subject, args.limit, args.headed, args.delay)
